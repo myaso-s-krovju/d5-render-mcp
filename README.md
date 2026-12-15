@@ -1,10 +1,10 @@
 # D5 Render MCP for Codex on Windows
 
-A local Model Context Protocol server for D5 Render. It lists camera scenes and switches the active viewport scene through Windows UI Automation. Tested with D5 Render 3.2.0.0764.
+Local MCP server for D5 Render on Windows. Use it to switch scenes, change sunlight intensity, select a visible named model or plant, and resize the selected object. Version 0.3.0 was verified on D5 Render 2.11.1.0620.
 
-[Download the verified ZIP from Releases](https://github.com/myaso-s-krovju/d5-render-mcp/releases)
+[Download the ZIP from GitHub Releases](https://github.com/myaso-s-krovju/d5-render-mcp/releases)
 
-Локальный MCP-сервер для полной версии D5 Render на Windows. Codex запускает сервер через `stdio`. Сервер читает интерфейс через Windows UI Automation. При переключении сцены он нажимает её миниатюру в открытом окне D5 и проверяет название активной сцены над 3D-видом.
+Codex запускает сервер через `stdio`. Сервер читает интерфейс через Windows UI Automation и проверяет результаты в самом D5 после переключения или редактирования.
 
 ## Установка
 
@@ -19,13 +19,17 @@ A local Model Context Protocol server for D5 Render. It lists camera scenes and 
 
 | Команда | Действие |
 | --- | --- |
-| `d5_status` | Находит открытые окна D5 Render, показывает их заголовки и PID, отмечает активное окно. |
+| `d5_status` | Находит окна D5 Render и показывает заголовок, PID, версию D5 и состояние переднего плана. |
 | `d5_inspect` | Читает дерево элементов окна. Подходит для диагностики конкретной сборки D5. |
 | `d5_list_scenes` | Читает список **Scene List**, заголовок проекта и название активной сцены. |
 | `d5_select_scene` | По подтверждению пользователя переключает сцену с точным именем. Принимает PID, заголовок окна и `project_title` из `d5_list_scenes`. |
+| `d5_get_sunlight_intensity`, `d5_set_sunlight_intensity` | Читают и меняют `Sunlight Intensity` в видимых настройках **Environment → Sky Light**. Для Geo Sky раскрой расширенные настройки через `⋮` рядом с **North Offset**. |
+| `d5_select_scene_object` | Выбирает единственную видимую модель или растение с точным именем в списке **Object** и проверяет выбор в **Inspector**. |
+| `d5_get_selected_object_size`, `d5_set_selected_object_size` | Читают размеры выбранного объекта и меняют указанную ось в единицах **Inspector**. При включённой пропорциональной связи D5 может изменить и остальные размеры. Сервер возвращает фактические X, Y, Z. |
 
-Для переключения оставь D5 Render на переднем плане и выведи нужную миниатюру в видимую часть списка. Во время команды указатель переместится на миниатюру. Список включает строки, которые D5 отдаёт Windows UI Automation. При необходимости раскрой группу или прокрути список в D5 и запроси его ещё раз. [Как Windows получает доступ к элементам интерфейса](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-providersoverview)
+Для команд изменения оставь D5 на переднем плане и выведи нужный элемент в видимую часть окна. Перед изменением инструмент сверяет заголовок проекта и, где применимо, сцену и имя объекта. Работа с озеленением охватывает выбор и изменение размеров объектов, уже размещённых в сцене. [Как Windows получает доступ к элементам интерфейса](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-providersoverview)
 
-## Проверка на D5 Render 3.2.0.0764
+## Проверки
 
-В новом проекте `Untitled - Unsaved` сервер прочитал `Scene 1` и `Scene 2`. Через `d5_select_scene` активная сцена сменилась с `Scene 2` на `Scene 1`. Повторный запрос списка и название над 3D-видом подтвердили переключение. Проект оставлен открытым без сохранения.
+- **D5 Render 2.11.1.0620, MCP 0.3.0.** В несохранённом тестовом проекте прочитали список, переключили `Scene 2 → Scene 1 → Scene 2`, изменили яркость солнца и размеры растения. Перед ошибочным запросом на изменение размера другого объекта сервер проверил имя и отклонил запрос. Результаты подтверждены повторным чтением D5.
+- **D5 Render 3.2.0.0764, MCP 0.2.0.** В несохранённом тестовом проекте прочитали список и подтвердили переключение `Scene 2 → Scene 1`.

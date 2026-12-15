@@ -6,8 +6,11 @@ internal static class ForegroundInput
 {
     private const uint RootWindow = 2;
     private const uint Mouse = 0;
+    private const uint Keyboard = 1;
     private const uint LeftDown = 0x0002;
     private const uint LeftUp = 0x0004;
+    private const uint KeyUp = 0x0002;
+    private const uint Unicode = 0x0004;
 
     public static void UsePhysicalCoordinates() => SetProcessDpiAwarenessContext(new nint(-4));
 
@@ -40,8 +43,55 @@ internal static class ForegroundInput
             throw new InvalidOperationException("D5 did not expose the thumbnail beside the scene name.");
         }
 
-        var y = (int)(preview.Top + preview.Height / 2);
-        foreach (var x in new[] { (int)(preview.Left + preview.Width / 2), (int)preview.Right - 6, (int)preview.Left + 6 })
+        ClickBounds(handle, row, preview);
+    }
+
+    public static void ClickElement(nint handle, AutomationElement element)
+    {
+        var info = element.Current;
+        if (info.IsOffscreen || !info.IsEnabled || info.BoundingRectangle.IsEmpty)
+        {
+            throw new InvalidOperationException("The target D5 control is disabled or offscreen.");
+        }
+        ClickBounds(handle, element, info.BoundingRectangle);
+    }
+
+    public static void ReplaceEdit(nint handle, AutomationElement edit, string value)
+    {
+        if (edit.Current.ControlType != ControlType.Edit)
+        {
+            throw new InvalidOperationException("D5 did not expose a text input for this value.");
+        }
+        ClickElement(handle, edit);
+        if (!SpinWait.SpinUntil(() => edit.Equals(AutomationElement.FocusedElement), 900))
+        {
+            throw new InvalidOperationException("The D5 field did not receive focus. No text was entered.");
+        }
+        RequireForeground(handle);
+        if (!edit.Equals(AutomationElement.FocusedElement))
+        {
+            throw new InvalidOperationException("D5 focus moved before the value could be entered.");
+        }
+        var keys = new List<Input> { Key(0x11), Key(0x41), Key(0x41, KeyUp), Key(0x11, KeyUp) };
+        foreach (char character in value)
+        {
+            keys.Add(Key(0, Unicode, character));
+            keys.Add(Key(0, Unicode | KeyUp, character));
+        }
+        keys.Add(Key(0x0D));
+        keys.Add(Key(0x0D, KeyUp));
+        Send(keys.ToArray());
+    }
+
+    private static Input Key(ushort virtualKey, uint flags = 0, ushort scan = 0) => new(Keyboard,
+        new InputData { Keyboard = new KeyboardInput { VirtualKey = virtualKey, Scan = scan, Flags = flags } });
+
+    private static void ClickBounds(nint handle, AutomationElement row, Rect bounds)
+    {
+        RequireForeground(handle);
+        var y = (int)(bounds.Top + bounds.Height / 2);
+        var nearEdge = (int)Math.Min(6, bounds.Width / 4);
+        foreach (var x in new[] { (int)(bounds.Left + bounds.Width / 2), (int)bounds.Right - nearEdge, (int)bounds.Left + nearEdge })
         {
             var point = new ScreenPoint(x, y);
             if (!IsPointWithinRow(handle, point, row))
@@ -50,7 +100,7 @@ internal static class ForegroundInput
             }
             if (!SetCursorPos(point.X, point.Y))
             {
-                throw new InvalidOperationException("Windows could not move the cursor to the D5 thumbnail.");
+                throw new InvalidOperationException("Windows could not move the cursor to the D5 control.");
             }
             RequireForeground(handle);
             if (!IsPointWithinRow(handle, point, row))
@@ -61,18 +111,18 @@ internal static class ForegroundInput
                  new Input(Mouse, new InputData { Mouse = new MouseInput { Flags = LeftUp } }));
             return;
         }
-        throw new InvalidOperationException("The D5 scene thumbnail is clipped or covered. Bring the full Scene List into view.");
+        throw new InvalidOperationException("The D5 control is clipped or covered. Bring it fully into view.");
     }
 
     private static void RequireForeground(nint handle)
     {
         if (!IsForeground(handle))
         {
-            throw new InvalidOperationException("Bring this D5 Render window to the foreground before using scene controls.");
+            throw new InvalidOperationException("Bring this D5 Render window to the foreground before using controls.");
         }
         if (new[] { 0x01, 0x10, 0x11, 0x12, 0x5B, 0x5C }.Any(key => GetAsyncKeyState(key) < 0))
         {
-            throw new InvalidOperationException("Release the mouse button and modifier keys before using scene controls.");
+            throw new InvalidOperationException("Release the mouse button and modifier keys before using D5 controls.");
         }
     }
 
@@ -109,10 +159,11 @@ internal static class ForegroundInput
     [StructLayout(LayoutKind.Sequential)]
     private readonly record struct Input(uint Type, InputData Data);
 
-    [StructLayout(LayoutKind.Sequential)]
+    [StructLayout(LayoutKind.Explicit)]
     private struct InputData
     {
-        public MouseInput Mouse;
+        [FieldOffset(0)] public MouseInput Mouse;
+        [FieldOffset(0)] public KeyboardInput Keyboard;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -120,6 +171,14 @@ internal static class ForegroundInput
     {
         public int X, Y;
         public uint Data, Flags, Time;
+        public nuint ExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KeyboardInput
+    {
+        public ushort VirtualKey, Scan;
+        public uint Flags, Time;
         public nuint ExtraInfo;
     }
 
