@@ -1,0 +1,318 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Windows.Automation;
+
+internal static class Program
+{
+    private static readonly HashSet<string> RenderProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "D5Render", "D5_Render", "D5_Launcher", "D5_Immerse", "D5RenderEditor", "D5Render-Win64-Shipping",
+    };
+
+    private static readonly HashSet<string> ScenePanelLabels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Scene List", "Scenes", "Список сцен", "Сцены", "场景列表",
+    };
+
+    private sealed record RenderWindow(int Pid, string Title, string ProcessName, nint Handle);
+    private sealed record TreeNode(AutomationElement Element, int Depth, int? Parent);
+    private sealed record ElementTree(List<TreeNode> Nodes, bool Truncated);
+    private sealed record SceneRow(AutomationElement Element, string Name);
+    private sealed record SceneState(string ProjectTitle, List<SceneRow> Rows, string? ActiveScene);
+
+    [MTAThread]
+    private static int Main(string[] args)
+    {
+        Console.OutputEncoding = new UTF8Encoding(false);
+        ForegroundInput.UsePhysicalCoordinates();
+        try
+        {
+            object result = args[0] switch
+            {
+                "status" => new { windows = FindWindows().Select(WindowInfo).ToArray() },
+                "inspect" => Inspect(ResolveWindow(ParsePid(args[1])), int.Parse(args[2]), int.Parse(args[3])),
+                "scenes" => ListScenes(ResolveWindow(ParsePid(args[1]))),
+                "select" => SelectScene(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4]),
+                _ => throw new InvalidOperationException("Unknown D5 UI Automation operation."),
+            };
+            Console.WriteLine(JsonSerializer.Serialize(result));
+            return 0;
+        }
+        catch (Exception exception)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { error = exception.Message }));
+            return 1;
+        }
+    }
+
+    private static int? ParsePid(string value) => string.IsNullOrEmpty(value) ? null : int.Parse(value);
+
+    private static List<RenderWindow> FindWindows()
+    {
+        var windows = new List<RenderWindow>();
+        foreach (Process process in Process.GetProcesses())
+        {
+            using (process)
+            {
+                try
+                {
+                    if (!RenderProcessNames.Contains(process.ProcessName) || process.MainWindowHandle == 0)
+                    {
+                        continue;
+                    }
+                    windows.Add(new RenderWindow(process.Id, process.MainWindowTitle,
+                        process.ProcessName, process.MainWindowHandle));
+                }
+                catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    // A process can exit during enumeration.
+                }
+            }
+        }
+        return windows;
+    }
+
+    private static object WindowInfo(RenderWindow window) => new
+    {
+        pid = window.Pid,
+        title = window.Title,
+        process = window.ProcessName,
+        foreground = ForegroundInput.IsForeground(InputHandle(window)),
+    };
+
+    private static nint InputHandle(RenderWindow window)
+    {
+        var root = AutomationElement.FromHandle(window.Handle);
+        var condition = new AndCondition(
+            new PropertyCondition(AutomationElement.ClassNameProperty, "CExternalWindow"),
+            new PropertyCondition(AutomationElement.ProcessIdProperty, window.Pid));
+        var hosts = root.FindAll(TreeScope.Children, condition);
+        if (hosts.Count == 1 && hosts[0].Current.NativeWindowHandle != 0)
+        {
+            return new nint(hosts[0].Current.NativeWindowHandle);
+        }
+        return window.Handle;
+    }
+
+    private static RenderWindow ResolveWindow(int? pid)
+    {
+        var windows = FindWindows().Where(window => pid is null || window.Pid == pid).ToList();
+        return windows.Count switch
+        {
+            1 => windows[0],
+            0 => throw new InvalidOperationException("Open D5 Render in the same Windows session, then call d5_status."),
+            _ => throw new InvalidOperationException("Multiple D5 Render windows are open. Supply the PID from d5_status."),
+        };
+    }
+
+    private static ElementTree Walk(AutomationElement root, TreeWalker walker, int maxDepth, int maxNodes)
+    {
+        var nodes = new List<TreeNode> { new(root, 0, null) };
+        for (int index = 0; index < nodes.Count; index++)
+        {
+            TreeNode node = nodes[index];
+            if (node.Depth >= maxDepth)
+            {
+                continue;
+            }
+            for (var child = walker.GetFirstChild(node.Element); child is not null;
+                 child = walker.GetNextSibling(child))
+            {
+                if (nodes.Count >= maxNodes)
+                {
+                    return new ElementTree(nodes, true);
+                }
+                nodes.Add(new TreeNode(child, node.Depth + 1, index));
+            }
+        }
+        return new ElementTree(nodes, false);
+    }
+
+    private static object Inspect(RenderWindow window, int depth, int maxNodes)
+    {
+        var root = AutomationElement.FromHandle(window.Handle);
+        var tree = Walk(root, TreeWalker.RawViewWalker, depth, maxNodes);
+        return new
+        {
+            window = WindowInfo(window),
+            truncated = tree.Truncated,
+            max_depth = depth,
+            elements = tree.Nodes.Select((node, index) =>
+            {
+                var info = node.Element.Current;
+                var bounds = info.BoundingRectangle;
+                return new
+                {
+                    index,
+                    parent = node.Parent,
+                    depth = node.Depth,
+                    name = info.Name,
+                    type = info.ControlType.ProgrammaticName,
+                    automation_id = info.AutomationId,
+                    native_handle = info.NativeWindowHandle,
+                    class_name = info.ClassName,
+                    framework = info.FrameworkId,
+                    offscreen = info.IsOffscreen,
+                    bounds = bounds.IsEmpty ? null : new { x = bounds.X, y = bounds.Y, width = bounds.Width, height = bounds.Height },
+                    invoke = node.Element.TryGetCurrentPattern(InvokePattern.Pattern, out _),
+                    selection_item = node.Element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out _),
+                    scene_value = info.ControlType == ControlType.Edit && info.AutomationId.Contains(".scene.", StringComparison.Ordinal)
+                        && node.Element.TryGetCurrentPattern(ValuePattern.Pattern, out object pattern)
+                        ? ((ValuePattern)pattern).Current.Value : null,
+                };
+            }).ToArray(),
+        };
+    }
+
+    private static SceneState ReadScenes(RenderWindow window)
+    {
+        var root = AutomationElement.FromHandle(window.Handle);
+        var tree = Walk(root, TreeWalker.RawViewWalker, 16, 2000);
+        if (tree.Truncated)
+        {
+            throw new InvalidOperationException("The D5 control tree exceeded the scene search limit.");
+        }
+        var document = tree.Nodes.Select(entry => entry.Element).FirstOrDefault(element =>
+        {
+            var info = element.Current;
+            return info.ControlType == ControlType.Document && !info.IsOffscreen
+                && info.AutomationId.EndsWith(".D5WebView.QObject", StringComparison.Ordinal);
+        });
+        var project = document?.Current.Name;
+        if (string.IsNullOrWhiteSpace(project))
+        {
+            throw new InvalidOperationException("Open a D5 Render project before using scene commands.");
+        }
+        var panels = tree.Nodes.Select(entry => entry.Element).Where(element =>
+        {
+            var info = element.Current;
+            return !info.IsOffscreen && info.AutomationId.EndsWith(".scene", StringComparison.Ordinal)
+                && info.AutomationId.Contains(".main-container.", StringComparison.Ordinal);
+        }).ToList();
+        if (panels.Count != 1)
+        {
+            throw new InvalidOperationException("Could not identify one D5 Scene List. Open the panel and inspect the window.");
+        }
+
+        var panel = panels[0];
+        var panelTree = Walk(panel, TreeWalker.RawViewWalker, 13, 1500);
+        if (panelTree.Truncated || !panelTree.Nodes.Any(entry => ScenePanelLabels.Contains(entry.Element.Current.Name.Trim())))
+        {
+            throw new InvalidOperationException("D5 did not expose a recognizable Scene List through Windows UI Automation.");
+        }
+        var rows = new List<SceneRow>();
+        foreach (var node in panelTree.Nodes)
+        {
+            if (node.Element.Current.ControlType == ControlType.Edit &&
+                node.Element.TryGetCurrentPattern(ValuePattern.Pattern, out object pattern))
+            {
+                var name = ((ValuePattern)pattern).Current.Value.Trim();
+                if (name.Length > 0)
+                {
+                    rows.Add(new SceneRow(node.Element, name));
+                }
+            }
+        }
+        return new SceneState(project, rows, FindActiveScene(window, tree, panel, rows));
+    }
+
+    private static string? FindActiveScene(RenderWindow window, ElementTree tree, AutomationElement panel, List<SceneRow> rows)
+    {
+        if (rows.Count == 0)
+        {
+            return null;
+        }
+        var panelRight = panel.Current.BoundingRectangle.Right;
+        var display = tree.Nodes.Where(node =>
+        {
+            var info = node.Element.Current;
+            return node.Parent is not null && info.ProcessId == window.Pid && !info.IsOffscreen
+                && info.ControlType == ControlType.Text && info.Name is "Display" or "显示" or "Отображение"
+                && info.BoundingRectangle.Left >= panelRight;
+        }).ToList();
+        if (display.Count != 1)
+        {
+            return null;
+        }
+
+        var displayControl = tree.Nodes[display[0].Parent!.Value];
+        var displayBounds = displayControl.Element.Current.BoundingRectangle;
+        var previousControl = Enumerable.Range(0, tree.Nodes.Count)
+            .Where(index => tree.Nodes[index].Parent == displayControl.Parent)
+            .Select(index => (Index: index, Bounds: tree.Nodes[index].Element.Current.BoundingRectangle))
+            .Where(candidate => !candidate.Bounds.IsEmpty && candidate.Bounds.Right <= displayBounds.Left
+                && Math.Abs(candidate.Bounds.Top - displayBounds.Top) <= 2)
+            .OrderByDescending(candidate => candidate.Bounds.Right)
+            .Select(candidate => (int?)candidate.Index)
+            .FirstOrDefault();
+        if (previousControl is null)
+        {
+            return null;
+        }
+
+        var sceneNames = rows.Select(row => row.Name).ToHashSet(StringComparer.Ordinal);
+        var matches = tree.Nodes.Where(node => node.Parent == previousControl)
+            .Select(node => node.Element.Current)
+            .Where(info => !info.IsOffscreen && info.ControlType == ControlType.Text && sceneNames.Contains(info.Name.Trim()))
+            .Select(info => info.Name.Trim()).Distinct(StringComparer.Ordinal).ToList();
+        return matches.Count == 1 ? matches[0] : null;
+    }
+
+    private static object ListScenes(RenderWindow window)
+    {
+        var state = ReadScenes(window);
+        return new
+        {
+            window = WindowInfo(window),
+            project_title = state.ProjectTitle,
+            active_scene = state.ActiveScene,
+            coverage = "Rows exposed by the D5 Scene List. Scroll or expand groups in D5 for additional rows.",
+            scenes = state.Rows.Select(row => new
+            {
+                name = row.Name,
+                active = state.ActiveScene is null ? (bool?)null : row.Name == state.ActiveScene,
+                offscreen = row.Element.Current.IsOffscreen,
+            }).ToArray(),
+        };
+    }
+
+    private static object SelectScene(RenderWindow window, string expectedTitle, string expectedProject, string sceneName)
+    {
+        var before = ReadScenes(window);
+        if (window.Title != expectedTitle || before.ProjectTitle != expectedProject)
+        {
+            throw new InvalidOperationException("The D5 window or project title changed. Refresh d5_list_scenes.");
+        }
+        var matches = before.Rows.Where(row => row.Name == sceneName).ToList();
+        if (matches.Count != 1)
+        {
+            throw new InvalidOperationException("The scene name did not match exactly one accessible row.");
+        }
+        if (before.ActiveScene == sceneName)
+        {
+            return new { project_title = before.ProjectTitle, active_scene = sceneName, already_active = true, verified = true };
+        }
+        if (ResolveWindow(window.Pid).Handle != window.Handle)
+        {
+            throw new InvalidOperationException("The D5 window changed during inspection. Read its status again.");
+        }
+
+        ForegroundInput.ClickScene(InputHandle(window), matches[0].Element);
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            Thread.Sleep(300);
+            var after = ReadScenes(window);
+            if (after.ProjectTitle != before.ProjectTitle)
+            {
+                throw new InvalidOperationException("The project title changed during the operation. Check D5 before retrying.");
+            }
+            if (after.ActiveScene == sceneName)
+            {
+                return new { project_title = after.ProjectTitle, previous_scene = before.ActiveScene,
+                    active_scene = sceneName, already_active = false, verified = true };
+            }
+        }
+        throw new InvalidOperationException("The viewport toolbar did not confirm the requested scene. Check D5 before retrying.");
+    }
+}
