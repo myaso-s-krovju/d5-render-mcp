@@ -38,6 +38,24 @@ internal static partial class Program
                 "select" => SelectScene(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4]),
                 "sunlight" => ReadSunlight(ResolveWindow(ParsePid(args[1]))),
                 "set-sunlight" => SetSunlight(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], args[5]),
+                "effect-value" => ReadEffectValue(ResolveWindow(ParsePid(args[1])), args[2]),
+                "set-effect-value" => SetEffectValue(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], args[5], args[6]),
+                "set-auto-exposure" => SetAutoExposure(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], bool.Parse(args[5])),
+                "search-assets" => SearchAssets(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], args[5]),
+                "asset-results" => ReadAssetResults(ResolveWindow(ParsePid(args[1])), args[2]),
+                "close-assets" => CloseAssets(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4]),
+                "pick-material" => PickMaterial(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], args[5], args[6], args[7]),
+                "material-uv" => ReadMaterialUv(ResolveWindow(ParsePid(args[1]))),
+                "set-material-uv" => SetMaterialUv(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], args[5], args[6], args[7]),
+                "library-preview" => ReadAssetLibraryImage(ResolveWindow(ParsePid(args[1]))),
+                "placement-status" => ReadPlacementStatus(ResolveWindow(ParsePid(args[1])), args[2]),
+                "arm-asset" => ArmAsset(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], args[5], args[6], args[7], args[8]),
+                "place-model" => PlaceArmedModel(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], args[5], args[6], args[7], args[8], int.Parse(args[9])),
+                "viewport-preview" => ReadViewportImage(ResolveWindow(ParsePid(args[1]))),
+                "object-location" => ReadObjectLocation(ResolveWindow(ParsePid(args[1]))),
+                "move-object" => MoveObject(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], args[5], args[6], args[7]),
+                "object-rotation" => ReadObjectRotation(ResolveWindow(ParsePid(args[1]))),
+                "rotate-object" => RotateObject(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], args[5], args[6], args[7]),
                 "object-size" => ReadObjectSize(ResolveWindow(ParsePid(args[1]))),
                 "select-object" => SelectObject(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], args[5]),
                 "set-object-size" => SetObjectSize(ResolveWindow(ParsePid(args[1])), args[2], args[3], args[4], args[5], args[6], args[7]),
@@ -67,14 +85,30 @@ internal static partial class Program
             {
                 try
                 {
-                    if (!RenderProcessNames.Contains(process.ProcessName) || process.MainWindowHandle == 0)
+                    if (!RenderProcessNames.Contains(process.ProcessName))
                     {
                         continue;
                     }
-                    windows.Add(new RenderWindow(process.Id, process.MainWindowTitle,
-                        process.ProcessName, process.MainWindowHandle, ReadD5Version(process)));
+                    var handle = process.MainWindowHandle;
+                    if (handle == 0)
+                    {
+                        continue;
+                    }
+                    var selected = AutomationElement.FromHandle(handle).Current;
+                    if (selected.ClassName is "CustMousePointer" or "LibraryWidget" or "D5CustomMask")
+                    {
+                        handle = ForegroundInput.FindMainWindow(process.Id);
+                        if (handle == 0)
+                        {
+                            continue;
+                        }
+                        selected = AutomationElement.FromHandle(handle).Current;
+                    }
+                    windows.Add(new RenderWindow(process.Id, selected.Name,
+                        process.ProcessName, handle, ReadD5Version(process)));
                 }
-                catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+                catch (Exception exception) when (exception is InvalidOperationException or ElementNotAvailableException
+                    or System.ComponentModel.Win32Exception)
                 {
                     // A process can exit during enumeration.
                 }
@@ -142,7 +176,8 @@ internal static partial class Program
         };
     }
 
-    private static ElementTree Walk(AutomationElement root, TreeWalker walker, int maxDepth, int maxNodes)
+    private static ElementTree Walk(AutomationElement root, TreeWalker walker, int maxDepth, int maxNodes,
+        bool editorOnly = false)
     {
         var nodes = new List<TreeNode> { new(root, 0, null) };
         for (int index = 0; index < nodes.Count; index++)
@@ -155,6 +190,10 @@ internal static partial class Program
             for (var child = walker.GetFirstChild(node.Element); child is not null;
                  child = walker.GetNextSibling(child))
             {
+                if (editorOnly && node.Depth <= 2 && child.Current.ClassName == "LibraryWidget")
+                {
+                    continue;
+                }
                 if (nodes.Count >= maxNodes)
                 {
                     return new ElementTree(nodes, true);
@@ -222,7 +261,7 @@ internal static partial class Program
     private static SceneState ReadSceneTree(RenderWindow window)
     {
         var root = AutomationElement.FromHandle(window.Handle);
-        var tree = Walk(root, TreeWalker.RawViewWalker, 16, 2000);
+        var tree = Walk(root, TreeWalker.RawViewWalker, 16, 2000, editorOnly: true);
         if (tree.Truncated)
         {
             throw new InvalidOperationException("The D5 control tree exceeded the scene search limit.");
@@ -297,6 +336,10 @@ internal static partial class Program
             {
                 return title;
             }
+        }
+        if (tree.Nodes.Any(entry => entry.Element.Current.ClassName == "D5FusionWrapper"))
+        {
+            throw new InvalidOperationException("D5 exposed its editor shell but did not expose a project document with a title through Windows UI Automation. Verify the opened view and D5 version.");
         }
         throw new InvalidOperationException("Open a D5 Render project before using scene commands.");
     }
